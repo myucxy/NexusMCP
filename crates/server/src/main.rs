@@ -141,13 +141,53 @@ fn init_logging() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-/// 不带 `--config` 启动时切到程序所在目录，使相对路径始终落在可执行文件旁边。
+/// 不带 `--config` 启动时确定默认工作目录：
+/// - macOS `.app` 安装包（`.../NexusMCP.app/Contents/MacOS/nexus-mcp`）→ `~/Library/Application Support/NexusMCP`（升级替换 .app 不丢配置）
+/// - Linux 系统目录安装（`/usr/bin`、`/usr/local/bin`）→ `$XDG_CONFIG_HOME/nexus-mcp` 或 `~/.config/nexus-mcp`
+/// - Windows 安装版（如 `D:\NexusMCP`）与便携解压版 → 程序所在目录（相对路径直接落在可执行文件旁边）
 fn switch_to_exe_dir() {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let _ = std::env::set_current_dir(dir);
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let dir_str = dir.to_string_lossy();
+        if dir_str.ends_with(".app/Contents/MacOS") {
+            if let Some(home) = std::env::var_os("HOME") {
+                let data_dir = PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("NexusMCP");
+                let _ = std::fs::create_dir_all(&data_dir);
+                let _ = std::env::set_current_dir(&data_dir);
+                return;
+            }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        if dir == Path::new("/usr/bin")
+            || dir == Path::new("/usr/local/bin")
+            || dir == Path::new("/bin")
+        {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+            if let Some(base) = base {
+                let data_dir = base.join("nexus-mcp");
+                let _ = std::fs::create_dir_all(&data_dir);
+                let _ = std::env::set_current_dir(&data_dir);
+                return;
+            }
+        }
+    }
+
+    let _ = std::env::set_current_dir(dir);
 }
 
 /// 跨平台单实例锁：通过操作系统独占文件锁保证同一配置文件仅运行一个实例。

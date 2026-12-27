@@ -1,4 +1,4 @@
-# NexusMCP v0.5.0
+# NexusMCP v0.5.1
 
 跨平台 Rust 本地工作区与**多 MCP 聚合网关**（Windows / macOS / Linux）：融合本地文件精细编辑、可选命令执行、**外部本地 MCP 自动聚合（stdio + Streamable HTTP）**、**内置 Cloudflare 隧道 + 标准 OAuth 2.1**，以及**纯 Rust 跨平台原生桌面控制台 + 系统托盘**（彻底移除本地 Web UI 管理端口）。
 
@@ -52,11 +52,17 @@
 
 ## 下载与安装（Windows / macOS / Linux）
 
-前往 [GitHub Releases](https://github.com/myucxy/NexusMCP/releases/latest) 下载对应平台的便携发布包，解压后直接运行即可：
+前往 [GitHub Releases](https://github.com/myucxy/NexusMCP/releases/latest) 下载对应平台的**安装版**或**便携版**：
 
-- **Windows (x86_64)**：`nexus-mcp-vX.Y.Z-windows-x86_64.zip`（双击 `nexus-mcp.exe`）
-- **macOS (Apple Silicon / Intel)**：`nexus-mcp-vX.Y.Z-macos-aarch64.tar.gz` / `nexus-mcp-vX.Y.Z-macos-x86_64.tar.gz`
-- **Linux (x86_64)**：`nexus-mcp-vX.Y.Z-linux-x86_64.tar.gz`
+- **Windows (x86_64)**：
+  - 安装版（推荐）：`nexus-mcp-vX.Y.Z-windows-x86_64-setup.exe`（自动读取上次安装目录，首次默认安装到 `D:\NexusMCP`，无 D 盘时自动回退到 `%LOCALAPPDATA%\NexusMCP`；覆盖升级自动保留 `config.toml`、`cloudflared.exe` 与密钥）
+  - 便携版：`nexus-mcp-vX.Y.Z-windows-x86_64.zip`（解压后双击 `nexus-mcp.exe`）
+- **macOS (Apple Silicon / Intel)**：
+  - 安装版：`nexus-mcp-vX.Y.Z-macos-aarch64.dmg` / `nexus-mcp-vX.Y.Z-macos-x86_64.dmg`（拖入 Applications，配置存放在 `~/Library/Application Support/NexusMCP` 升级不丢失）
+  - 便携版：`nexus-mcp-vX.Y.Z-macos-aarch64.tar.gz` / `nexus-mcp-vX.Y.Z-macos-x86_64.tar.gz`
+- **Linux (x86_64)**：
+  - 安装版：`nexus-mcp-vX.Y.Z-linux-amd64.deb`（`sudo apt install ./nexus-mcp-*.deb`，配置存放在 `~/.config/nexus-mcp`）
+  - 便携版：`nexus-mcp-vX.Y.Z-linux-x86_64.tar.gz`
 
 > 应用内置 **GitHub Release 版本检测**：启动时后台静默检查新版本，侧边栏底部也可随时点击「检查更新」查看并跳转下载最新版本。
 

@@ -23,25 +23,21 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: windows-x86_64
-            ext: zip
             bin: nexus-mcp.exe
             run_tests: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
-            ext: tar.gz
             bin: nexus-mcp
             run_tests: true
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: macos-aarch64
-            ext: tar.gz
             bin: nexus-mcp
             run_tests: true
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact: macos-x86_64
-            ext: tar.gz
             bin: nexus-mcp
             run_tests: false
 
@@ -85,27 +81,50 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --bin nexus-mcp
 
-      - name: Package portable archive (Windows)
+      - name: Package Windows portable zip and Inno Setup installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart("v")
+          if (-not ($ver -match '^\d+\.\d+\.\d+')) { $ver = "0.5.1" }
           $dirName = "nexus-mcp-$tag-${{ matrix.artifact }}"
           $stage = Join-Path $PWD "release-stage/$dirName"
+          $outDir = Join-Path $PWD "release-assets"
           New-Item -ItemType Directory -Path "$stage/plugins" -Force | Out-Null
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/" -Force
           Copy-Item "README.md", "config.example.toml" "$stage/" -Force
           Copy-Item "plugins/README.md" "$stage/plugins/" -Force
-          New-Item -ItemType Directory -Path "release-assets" -Force | Out-Null
-          $zipPath = "release-assets/$dirName.zip"
+
+          # 1. Portable ZIP
+          $zipPath = Join-Path $outDir "$dirName.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
 
-      - name: Package portable archive (Linux / macOS)
-        if: runner.os != 'Windows'
+          # 2. Windows Setup Installer (.exe, remembers previous install dir, defaults to D:\NexusMCP)
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc -and (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" "/DMyStageDir=$stage" "/DMyOutputDir=$outDir" "/DMyOutputBaseFilename=$dirName-setup" "installer\nexus-mcp.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Package Linux portable tar.gz and .deb installer
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then VER="0.5.1"; fi
           DIR_NAME="nexus-mcp-${TAG}-${{ matrix.artifact }}"
           STAGE="release-stage/${DIR_NAME}"
           mkdir -p "${STAGE}/plugins" release-assets
@@ -113,7 +132,108 @@ jobs:
           chmod +x "${STAGE}/${{ matrix.bin }}"
           cp README.md config.example.toml "${STAGE}/"
           cp plugins/README.md "${STAGE}/plugins/"
+
+          # 1. Portable tar.gz
           tar -C release-stage -czf "release-assets/${DIR_NAME}.tar.gz" "${DIR_NAME}"
+
+          # 2. Debian / Ubuntu .deb installer
+          DEB_ROOT="deb-stage"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/bin" \
+                   "${DEB_ROOT}/usr/share/applications" \
+                   "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${DEB_ROOT}/usr/bin/nexus-mcp"
+          chmod 0755 "${DEB_ROOT}/usr/bin/nexus-mcp"
+          cp "crates/server/assets/icon_256.png" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/nexus-mcp.png"
+          cat > "${DEB_ROOT}/usr/share/applications/nexus-mcp.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=NexusMCP
+          Comment=Cross-platform local workspace & multi-MCP aggregator gateway
+          Exec=/usr/bin/nexus-mcp
+          Icon=nexus-mcp
+          Terminal=false
+          Categories=Development;Utility;
+          EOF
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: nexus-mcp
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: NexusMCP Contributors <https://github.com/myucxy/NexusMCP>
+          Depends: libgtk-3-0, libgl1, libxkbcommon0
+          Recommends: libayatana-appindicator3-1 | libappindicator3-1
+          Description: Cross-platform Rust local workspace & multi-MCP aggregator gateway
+           Native desktop GUI, system tray, Cloudflare Tunnel, OAuth 2.1, and external MCP aggregator.
+          EOF
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "release-assets/nexus-mcp-${TAG}-linux-amd64.deb"
+
+      - name: Package macOS portable tar.gz and .dmg installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then VER="0.5.1"; fi
+          DIR_NAME="nexus-mcp-${TAG}-${{ matrix.artifact }}"
+          STAGE="release-stage/${DIR_NAME}"
+          mkdir -p "${STAGE}/plugins" release-assets
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
+          chmod +x "${STAGE}/${{ matrix.bin }}"
+          cp README.md config.example.toml "${STAGE}/"
+          cp plugins/README.md "${STAGE}/plugins/"
+
+          # 1. Portable tar.gz
+          tar -C release-stage -czf "release-assets/${DIR_NAME}.tar.gz" "${DIR_NAME}"
+
+          # 2. macOS .app bundle + .dmg installer
+          APP_DIR="dmg-stage/NexusMCP.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${APP_DIR}/Contents/MacOS/nexus-mcp"
+          chmod +x "${APP_DIR}/Contents/MacOS/nexus-mcp"
+
+          ICONSET="AppIcon.iconset"
+          mkdir -p "${ICONSET}"
+          for sz in 16 32 128 256; do
+            sips -z "${sz}" "${sz}" crates/server/assets/icon_256.png --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            if [ "${sz2}" -le 256 ]; then
+              sips -z "${sz2}" "${sz2}" crates/server/assets/icon_256.png --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+            fi
+          done
+          iconutil -c icns "${ICONSET}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>NexusMCP</string>
+            <key>CFBundleDisplayName</key>
+            <string>NexusMCP</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.nexusmcp.app</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>nexus-mcp</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          ln -s /Applications "dmg-stage/Applications"
+          hdiutil create -volname "NexusMCP ${TAG}" -srcfolder dmg-stage -ov -format UDZO "release-assets/${DIR_NAME}.dmg"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

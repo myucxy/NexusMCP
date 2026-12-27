@@ -50,5 +50,24 @@ $zipItems = @("nexus-mcp.exe", "README.md", "config.example.toml", "plugins", "c
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path $zipItems -DestinationPath $zipPath -CompressionLevel Optimal
 
-Write-Host "`n完成！发布包已生成：$zipPath" -ForegroundColor Green
-Write-Host "直接解压并双击 nexus-mcp.exe 即可打开原生桌面控制台并驻留系统托盘。" -ForegroundColor Green
+Write-Host "`n完成！便携发布包已生成：$zipPath" -ForegroundColor Green
+
+$iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+    $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+}
+if (-not $iscc -and (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+    $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+}
+if ($iscc -and (Test-Path ".\installer\nexus-mcp.iss")) {
+    Write-Host "==> [可选] 检测到 Inno Setup，正在生成 Windows 安装版..." -ForegroundColor Cyan
+    $ver = (Select-String -Path ".\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+    if (-not $ver) { $ver = "0.5.1" }
+    $setupBase = "nexus-mcp-v$ver-windows-x86_64-setup"
+    & $iscc "/DMyAppVersion=$ver" "/DMyStageDir=$pkg" "/DMyOutputDir=$dist" "/DMyOutputBaseFilename=$setupBase" ".\installer\nexus-mcp.iss"
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup 打包安装版失败（退出码 $LASTEXITCODE）" }
+    Write-Host "完成！Windows 安装版已生成：$(Join-Path $dist "$setupBase.exe")" -ForegroundColor Green
+} else {
+    Write-Host "提示：未检测到本机 Inno Setup，如需本地编译安装版 .exe 可安装 Inno Setup 6 或直接打 tag 由 GitHub Actions 自动生成。" -ForegroundColor Yellow
+}
+Write-Host "直接解压便携包或运行安装版即可打开原生桌面控制台并驻留系统托盘。" -ForegroundColor Green
