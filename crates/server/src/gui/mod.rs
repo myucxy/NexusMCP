@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::warn;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -519,13 +519,6 @@ impl NexusGuiApp {
         }
     }
 
-    fn trigger_real_exit(&mut self, ctx: &egui::Context) {
-        info!("收到退出指令，正在优雅关闭 NexusMCP");
-        self.allow_exit.store(true, Ordering::SeqCst);
-        self.cancel.cancel();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-
     fn drain_ui_events(&mut self) {
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
@@ -898,40 +891,19 @@ impl NexusGuiApp {
                     ui.add_space(2.0);
                 }
 
-                // 底部全局应用控制（托盘驻留 + 退出；若有新版本时提供醒目直达按钮）
+                // 底部轻量提示（右上角关闭按钮自动最小化到系统托盘，退出统一在托盘右键菜单完成）
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(2.0);
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 28.0],
-                            egui::Button::new(RichText::new("彻底退出").color(theme::DANGER_TEXT))
-                                .fill(theme::DANGER_BG)
-                                .stroke(egui::Stroke::new(1.0_f32, theme::DANGER_BORDER))
-                                .corner_radius(egui::CornerRadius::same(6)),
-                        )
-                        .clicked()
-                    {
-                        self.trigger_real_exit(ctx);
-                    }
-
-                    if self.tray.is_some()
-                        && ui
-                            .add_sized(
-                                [ui.available_width(), 28.0],
-                                egui::Button::new(
-                                    RichText::new("隐藏到托盘").color(theme::TEXT_PRIMARY),
-                                )
-                                .fill(theme::BG_ELEVATED)
-                                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                                .corner_radius(egui::CornerRadius::same(6)),
-                            )
-                            .clicked()
-                    {
-                        self.window_visible = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    if self.tray.is_some() {
+                        ui.label(
+                            RichText::new("关闭窗口自动驻留托盘\n退出请右键系统托盘图标")
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
                     }
 
                     if let Some(info) = self.update_info.as_ref().filter(|i| i.has_update) {
+                        ui.add_space(6.0);
                         let url = info.html_url.clone();
                         let label = format!("更新 {} ↗", info.tag_name);
                         if ui
