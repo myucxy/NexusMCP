@@ -6,7 +6,7 @@
 ; - 升级安装前自动关闭后台托盘中的 nexus-mcp.exe（并由 Job Object 连带停止 cloudflared.exe）
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.1"
+  #define MyAppVersion "0.5.2"
 #endif
 #ifndef MyStageDir
   #define MyStageDir "..\dist\nexus-mcp-win64"
@@ -15,7 +15,7 @@
   #define MyOutputDir "..\dist"
 #endif
 #ifndef MyOutputBaseFilename
-  #define MyOutputBaseFilename "nexus-mcp-v0.5.1-windows-x86_64-setup"
+  #define MyOutputBaseFilename "nexus-mcp-v0.5.2-windows-x86_64-setup"
 #endif
 
 [Setup]
