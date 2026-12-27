@@ -24,7 +24,8 @@
    - `fs_diff`、`fs_delete`（默认移入 `.mcp_trash` 回收站）、`fs_trash_list`、`fs_trash_restore`（恢复前强校验 `PathGuard`）、`fs_list_dir`、`fs_search`
 5. **可选本地命令执行（`nexus-plugin-exec`，默认关闭）**：
    - 提供 `cmd_run`、`cmd_start`、`cmd_output`、`cmd_kill`、`cmd_list`；关闭时不暴露且自动终止后台进程。
-   - 配置 `allowed_programs` 时启用无 shell 直启模式，禁止 shell 元字符、程序路径前缀与自定义 `env` 劫持；全平台进程树守护与超时强杀。
+   - 支持三种授权模式热切换：**白名单直启**（`allowlist`，无 shell 直启 + 禁自定义 env）、**逐次人工弹窗授权**（`approval`，AI 每次执行命令自动弹起本地桌面审批弹窗，点允许才执行）、**完全放行**（`unrestricted`，凭鉴权直接执行任意命令）。
+   - 支持**不限超时时间**（默认超时设为 `0` 或勾选「不限超时时间」等待长耗时任务自然结束）与按秒超时强杀进程树。
 6. **两级安全黑名单（`PathGuard`）**：
    - 自动保护 `.env` / 密钥 / `.mcp_trash` / `~/.cloudflared` 以及运行期自身的 `config.toml`、`config.toml.broken-*`、`oauth_tokens.json`、`logs/` 目录。
 

@@ -56,14 +56,20 @@ refresh_token_ttl_secs = 2592000
 token_store = "./oauth_tokens.json"
 
 [exec]
-# 本地命令执行插件（cmd_run / cmd_start / cmd_output / cmd_kill / cmd_list），高风险默认关闭
+# 本地命令执行插件（cmd_run / cmd_start / cmd_output / cmd_kill / cmd_list），默认关闭
 enabled = false
+# 授权模式：
+# - allowlist    = 白名单直启 / 常规防呆模式（默认）
+# - approval     = 逐次人工弹窗授权模式（每次执行命令均在本地桌面弹窗确认后执行）
+# - unrestricted = 完全放行模式（凭鉴权直接执行任意命令，不限制白名单与内置高危黑名单）
+mode = "allowlist"
+# 超时时间（秒）；设为 0 表示不限超时时间（等待命令自然结束）
 default_timeout_secs = 60
 max_timeout_secs = 300
 max_output_bytes = 65536
-# 程序白名单（如 ["cargo", "git", "python", "node"]，面向原生可执行文件裸名）：
+# 程序白名单（仅 allowlist 模式生效，如 ["cargo", "git", "python", "node"]）：
 # - 非空时启用无 shell 直启模式，拒绝拼接符号、路径前缀与自定义 env
-# - 留空表示允许以当前账号执行任意命令（仅保留基础高危词防呆护栏）
+# - 留空表示允许以当前账号执行任意命令（保留基础高危词防呆护栏）
 allowed_programs = []
 extra_denied_patterns = []
 allow_in_read_only = false

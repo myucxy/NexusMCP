@@ -380,15 +380,33 @@ pub async fn set_autostart(rt: &SharedRuntime, enabled: bool) -> Result<(), Stri
     Ok(())
 }
 
-// ---- 目录安全与本地命令 ----
+pub async fn save_server_name(rt: &SharedRuntime, name: String) -> Result<String, String> {
+    let mut cfg = rt.config.write().await;
+    cfg.server.name = name.trim().to_string();
+    let display = cfg.server.display_name();
+    cfg.save(&rt.config_path)
+        .map_err(|e| format!("保存本机名称失败: {e:#}"))?;
+    Ok(display)
+}
+
+pub async fn set_tunnel_autostart(rt: &SharedRuntime, enabled: bool) -> Result<(), String> {
+    let mut cfg = rt.config.write().await;
+    cfg.tunnel.enabled = enabled;
+    cfg.save(&rt.config_path)
+        .map_err(|e| format!("保存隧道自启选项失败: {e:#}"))?;
+    Ok(())
+}
+
+// ---- 工作区与本地命令安全 ----
 
 pub struct SaveMcpSecurityParams {
-    pub server_name: String,
     pub allowed_roots: Vec<String>,
     pub allowed_hosts: Vec<String>,
     pub read_only: bool,
     pub allow_permanent_delete: bool,
     pub exec_enabled: bool,
+    pub exec_mode: nexus_core::ExecMode,
+    pub exec_unlimited_timeout: bool,
     pub exec_timeout_secs: u64,
     pub exec_allowed_programs: Vec<String>,
 }
@@ -420,14 +438,20 @@ pub async fn save_mcp_security(
 
     let updated_exec = {
         let mut cfg = rt.config.write().await;
-        cfg.server.name = req.server_name.trim().to_string();
         cfg.filesystem.allowed_roots = roots;
         cfg.filesystem.read_only = req.read_only;
         cfg.filesystem.allow_permanent_delete = req.allow_permanent_delete;
         cfg.server.allowed_hosts = hosts;
         cfg.exec.enabled = req.exec_enabled;
-        let max_t = cfg.exec.max_timeout_secs.max(1);
-        cfg.exec.default_timeout_secs = req.exec_timeout_secs.clamp(1, max_t);
+        cfg.exec.mode = req.exec_mode;
+        if req.exec_unlimited_timeout {
+            cfg.exec.default_timeout_secs = 0;
+            cfg.exec.max_timeout_secs = 0;
+        } else {
+            let secs = req.exec_timeout_secs.clamp(1, 86_400);
+            cfg.exec.default_timeout_secs = secs;
+            cfg.exec.max_timeout_secs = secs.max(300);
+        }
         cfg.exec.allowed_programs = req
             .exec_allowed_programs
             .into_iter()
@@ -440,6 +464,7 @@ pub async fn save_mcp_security(
     };
 
     let exec_enabled_now = updated_exec.enabled;
+    let exec_mode_now = updated_exec.mode;
     {
         let mut ctx = rt.tool_ctx.write().await;
         ctx.path_guard = new_guard;
@@ -448,10 +473,13 @@ pub async fn save_mcp_security(
     }
 
     if !exec_enabled_now {
+        rt.exec_plugin.reject_all_approvals();
         let stopped = rt.exec_plugin.stop_all_background().await;
         if stopped > 0 {
             info!(stopped, "命令执行功能已关闭，已停止所有运行中的后台进程");
         }
+    } else if exec_mode_now != nexus_core::ExecMode::Approval {
+        rt.exec_plugin.reject_all_approvals();
     }
 
     rt.mcp_hub.notify_tools_changed();

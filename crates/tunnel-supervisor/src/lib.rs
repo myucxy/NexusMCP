@@ -817,6 +817,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::io::{Read as _, Write as _};
+    #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -1018,6 +1019,7 @@ mod tests {
         cancel.cancel();
     }
 
+    #[cfg(windows)]
     async fn poll_status(
         controller: &TunnelController,
         done: impl Fn(&TunnelStatus) -> bool,

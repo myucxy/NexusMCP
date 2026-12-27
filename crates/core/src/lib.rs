@@ -5,8 +5,8 @@ pub mod process_guard;
 pub mod trash;
 
 pub use config::{
-    parse_mcp_servers_json, AppConfig, ExecConfig, ExternalMcpServerConfig, ExternalMcpTransport,
-    OAuthConfig, TunnelConfig,
+    parse_mcp_servers_json, AppConfig, ExecConfig, ExecMode, ExternalMcpServerConfig,
+    ExternalMcpTransport, OAuthConfig, TunnelConfig,
 };
 pub use path_guard::{AccessMode, PathGuard};
 pub use plugin::{

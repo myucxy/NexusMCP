@@ -318,6 +318,7 @@ fn verify_signature(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn parse_signature_output(stdout: &str, command_ok: bool) -> Result<(), String> {
     let status = stdout
         .lines()

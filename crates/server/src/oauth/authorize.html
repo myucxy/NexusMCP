@@ -46,7 +46,7 @@
     授权后将跳转到：<code>{{REDIRECT_URI}}</code>
   </div>
   <form method="post" action="/oauth/authorize" autocomplete="off">
-{{FIELDS}}    <label for="api_key">API Key（在 NexusMCP 桌面控制台「工作区与安全」里复制）</label>
+{{FIELDS}}    <label for="api_key">API Key（在 NexusMCP 桌面控制台「客户端接入」页复制）</label>
     <input type="password" id="api_key" name="api_key" placeholder="粘贴 API Key" required autofocus />
 {{ERROR}}    <button type="submit">授权</button>
   </form>

@@ -13,7 +13,7 @@ use nexus_core::config::{
     normalize_external_mcp_id, parse_mcp_servers_json, ExternalMcpServerConfig,
     ExternalMcpTransport,
 };
-use nexus_core::{AppConfig, TrashEntryMeta};
+use nexus_core::{AppConfig, ExecMode, TrashEntryMeta};
 use nexus_plugin_mcp::ExternalMcpStatus;
 use nexus_tunnel_supervisor::{DownloadState, TunnelStatus};
 use std::collections::BTreeMap;
@@ -28,9 +28,10 @@ use tracing::{info, warn};
 enum Tab {
     Tunnel,
     ExternalMcp,
-    Security,
-    Trash,
+    Workspace,
     Connect,
+    Trash,
+    Settings,
 }
 
 #[derive(Clone)]
@@ -61,6 +62,8 @@ enum UiEvent {
         manual: bool,
         result: Result<ReleaseInfo, String>,
     },
+    /// 逐次人工弹窗授权模式收到新命令请求时唤醒窗口
+    ApprovalWake,
 }
 
 struct ExternalEditorState {
@@ -216,6 +219,9 @@ struct NexusGuiApp {
     allow_permanent_delete: bool,
     exec_enabled: bool,
     prev_exec_enabled: bool,
+    exec_mode: ExecMode,
+    prev_exec_mode: ExecMode,
+    exec_unlimited_timeout: bool,
     exec_timeout_text: String,
     exec_programs_text: String,
     show_api_key: bool,
@@ -273,6 +279,18 @@ impl NexusGuiApp {
         } = init;
         let brand_texture = load_brand_texture(&egui_ctx);
         let (ev_tx, ev_rx) = mpsc::channel();
+        // 注册逐次人工弹窗授权唤醒回调：收到命令请求时即使窗口隐藏在托盘也立即拉起聚焦
+        {
+            let wake_ctx = egui_ctx.clone();
+            let wake_tx = ev_tx.clone();
+            runtime.exec_plugin.set_approval_notify(Arc::new(move || {
+                wake_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                wake_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                wake_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                let _ = wake_tx.send(UiEvent::ApprovalWake);
+                wake_ctx.request_repaint();
+            }));
+        }
         let mut app = Self {
             runtime,
             rt_handle,
@@ -315,6 +333,9 @@ impl NexusGuiApp {
             allow_permanent_delete: false,
             exec_enabled: false,
             prev_exec_enabled: false,
+            exec_mode: ExecMode::Allowlist,
+            prev_exec_mode: ExecMode::Allowlist,
+            exec_unlimited_timeout: false,
             exec_timeout_text: "60".to_string(),
             exec_programs_text: String::new(),
             show_api_key: false,
@@ -437,14 +458,21 @@ impl NexusGuiApp {
         self.allow_permanent_delete = cfg.filesystem.allow_permanent_delete;
         self.exec_enabled = cfg.exec.enabled;
         self.prev_exec_enabled = cfg.exec.enabled;
-        self.exec_timeout_text = cfg.exec.default_timeout_secs.to_string();
+        self.exec_mode = cfg.exec.mode;
+        self.prev_exec_mode = cfg.exec.mode;
+        self.exec_unlimited_timeout = cfg.exec.default_timeout_secs == 0;
+        self.exec_timeout_text = if cfg.exec.default_timeout_secs == 0 {
+            "60".to_string()
+        } else {
+            cfg.exec.default_timeout_secs.to_string()
+        };
         self.exec_programs_text = cfg.exec.allowed_programs.join("\n");
         self.oauth_url_input = cfg.oauth.public_url.clone();
         self.last_synced_oauth_url = cfg.oauth.public_url.clone();
     }
 
-    /// 检查「工作区与安全」页是否有未保存的表单改动
-    fn is_security_form_dirty(&self) -> bool {
+    /// 检查「工作区与命令」页是否有未保存的表单改动
+    fn is_workspace_form_dirty(&self) -> bool {
         let Some(snap) = &self.snapshot else {
             return false;
         };
@@ -459,13 +487,18 @@ impl NexusGuiApp {
         let orig_hosts = cfg.server.allowed_hosts.join("\n");
         let orig_progs = cfg.exec.allowed_programs.join("\n");
 
-        self.server_name_input.trim() != cfg.server.name.trim()
-            || self.roots_text.trim() != orig_roots.trim()
+        let orig_unlimited = cfg.exec.default_timeout_secs == 0;
+        let timeout_dirty = self.exec_unlimited_timeout != orig_unlimited
+            || (!self.exec_unlimited_timeout
+                && self.exec_timeout_text.trim() != cfg.exec.default_timeout_secs.to_string());
+
+        self.roots_text.trim() != orig_roots.trim()
             || self.hosts_text.trim() != orig_hosts.trim()
             || self.read_only != cfg.filesystem.read_only
             || self.allow_permanent_delete != cfg.filesystem.allow_permanent_delete
             || self.exec_enabled != cfg.exec.enabled
-            || self.exec_timeout_text.trim() != cfg.exec.default_timeout_secs.to_string()
+            || self.exec_mode != cfg.exec.mode
+            || timeout_dirty
             || self.exec_programs_text.trim() != orig_progs.trim()
     }
 
@@ -518,7 +551,9 @@ impl NexusGuiApp {
                             self.last_synced_oauth_url = latest_oauth;
                         }
                         self.app_autostart = snap.config.autostart;
+                        self.tunnel_enabled = snap.config.tunnel.enabled;
                         self.prev_exec_enabled = snap.config.exec.enabled;
+                        self.prev_exec_mode = snap.config.exec.mode;
                     }
 
                     // 更新日志缓存（仅在变化时重新 join）
@@ -673,6 +708,9 @@ impl NexusGuiApp {
                         }
                     }
                 }
+                UiEvent::ApprovalWake => {
+                    self.window_visible = true;
+                }
             }
         }
     }
@@ -726,7 +764,12 @@ impl NexusGuiApp {
             let ok = s.external_mcps.iter().filter(|m| m.connected).count();
             (ok, s.external_mcps.len())
         });
-        let security_dirty = self.is_security_form_dirty();
+        let workspace_dirty = self.is_workspace_form_dirty();
+        let has_update = self
+            .update_info
+            .as_ref()
+            .map(|i| i.has_update)
+            .unwrap_or(false);
 
         egui::SidePanel::left("nexus_sidebar")
             .resizable(false)
@@ -761,9 +804,9 @@ impl NexusGuiApp {
                 ui.separator();
                 ui.add_space(8.0);
 
-                // 导航按钮列表
+                // 导航按钮列表（6 大单一职责页面，功能归属互不交叉）
                 type NavItem<'a> = (Tab, &'a str, Option<(String, Color32)>);
-                let nav_items: [NavItem<'_>; 5] = [
+                let nav_items: [NavItem<'_>; 6] = [
                     (Tab::Tunnel, "总览与隧道", Some(("●".to_string(), tunnel_dot))),
                     (
                         Tab::ExternalMcp,
@@ -773,12 +816,17 @@ impl NexusGuiApp {
                         }),
                     ),
                     (
-                        Tab::Security,
-                        "工作区与安全",
-                        security_dirty.then(|| ("未保存".to_string(), theme::WARNING)),
+                        Tab::Workspace,
+                        "工作区与命令",
+                        workspace_dirty.then(|| ("未保存".to_string(), theme::WARNING)),
                     ),
-                    (Tab::Trash, "回收站", None),
                     (Tab::Connect, "客户端接入", None),
+                    (Tab::Trash, "回收站", None),
+                    (
+                        Tab::Settings,
+                        "系统设置",
+                        has_update.then(|| ("新版".to_string(), theme::SUCCESS)),
+                    ),
                 ];
 
                 for (tab, label, badge_opt) in nav_items {
@@ -850,7 +898,7 @@ impl NexusGuiApp {
                     ui.add_space(2.0);
                 }
 
-                // 底部操作区（隐藏托盘 + 退出）
+                // 底部全局应用控制（托盘驻留 + 退出；若有新版本时提供醒目直达按钮）
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(2.0);
                     if ui
@@ -883,45 +931,26 @@ impl NexusGuiApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
 
-                    // 版本检查 / 新版本直达下载按钮
-                    let update_btn_resp = if let Some(info) =
-                        self.update_info.as_ref().filter(|i| i.has_update)
-                    {
+                    if let Some(info) = self.update_info.as_ref().filter(|i| i.has_update) {
                         let url = info.html_url.clone();
-                        let label = format!("新版本 {} ↗", info.tag_name);
-                        let resp = ui.add_sized(
-                            [ui.available_width(), 28.0],
-                            egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+                        let label = format!("更新 {} ↗", info.tag_name);
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::Button::new(
+                                    RichText::new(label).strong().color(Color32::WHITE),
+                                )
                                 .fill(theme::ACCENT_BTN)
                                 .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_TEXT))
                                 .corner_radius(egui::CornerRadius::same(6)),
-                        );
-                        if resp.clicked() {
+                            )
+                            .clicked()
+                        {
                             if let Err(e) = open_url_in_browser(&url) {
                                 self.show_toast(format!("打开下载页失败: {e}"), false);
                             }
                         }
-                        Some(resp)
-                    } else {
-                        let label = if self.update_checking {
-                            "正在检查更新..."
-                        } else {
-                            "检查更新"
-                        };
-                        let resp = ui.add_enabled(
-                            !self.update_checking,
-                            egui::Button::new(RichText::new(label).color(theme::TEXT_SECONDARY))
-                                .min_size(Vec2::new(ui.available_width(), 28.0))
-                                .fill(theme::BG_CARD)
-                                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                .corner_radius(egui::CornerRadius::same(6)),
-                        );
-                        if resp.clicked() {
-                            self.request_update_check(true);
-                        }
-                        Some(resp)
-                    };
-                    let _ = update_btn_resp;
+                    }
 
                     ui.separator();
                 });
@@ -962,10 +991,14 @@ impl NexusGuiApp {
                     &mut cols[1],
                     "对外暴露工具",
                     &format!("{} 个", snap.exposed_tools_count),
-                    if snap.config.exec.enabled {
-                        "含本地命令执行"
-                    } else {
+                    if !snap.config.exec.enabled {
                         "本地命令已关闭"
+                    } else {
+                        match snap.config.exec.mode {
+                            ExecMode::Allowlist => "命令：白名单保护",
+                            ExecMode::Approval => "命令：逐次弹窗授权",
+                            ExecMode::Unrestricted => "命令：完全放行",
+                        }
                     },
                     theme::ACCENT_TEXT,
                 );
@@ -1053,41 +1086,24 @@ impl NexusGuiApp {
                 }
 
                 ui.add_space(10.0);
-                let can_control_running = st.enabled || st.running;
+                // 状态机主控按钮：未开启时显示「一键开启隧道」，运行/启用时显示「重启隧道 + 停止隧道」，消除重复按钮
+                let is_active = st.enabled || st.running;
                 ui.horizontal_wrapped(|ui| {
                     if self.one_click_busy {
                         ui.spinner();
                     }
-                    if theme::primary_button(ui, "一键开启隧道", !self.one_click_busy).clicked() {
-                        self.trigger_one_click_tunnel();
-                    }
-                    if theme::secondary_button(ui, "重启隧道", can_control_running).clicked() {
-                        self.run_tunnel_control("restart");
-                    }
-                    if theme::danger_button(ui, "停止隧道", can_control_running).clicked() {
-                        self.run_tunnel_control("stop");
-                    }
-                    if theme::secondary_button(ui, "下载 / 更新 cloudflared", !dl.running)
-                        .clicked()
-                    {
-                        let rt = self.runtime.clone();
-                        let tx = self.ev_tx.clone();
-                        let ectx = self.egui_ctx.clone();
-                        self.rt_handle.spawn(async move {
-                            let ev = match app_service::download_tunnel_binary(&rt).await {
-                                Ok(()) => {
-                                    UiEvent::Toast("已开始下载 cloudflared...".to_string(), true)
-                                }
-                                Err(e) => UiEvent::Toast(e, false),
-                            };
-                            let _ = tx.send(ev);
-                            ectx.request_repaint();
-                        });
-                    }
-                    if self.tunnel_mode != "token"
-                        && theme::secondary_button(ui, "绑定自有固定域名 →", true).clicked()
-                    {
-                        self.tunnel_mode = "token".to_string();
+                    if !is_active {
+                        if theme::primary_button(ui, "一键开启隧道", !self.one_click_busy).clicked()
+                        {
+                            self.trigger_one_click_tunnel();
+                        }
+                    } else {
+                        if theme::secondary_button(ui, "重启隧道", !self.one_click_busy).clicked() {
+                            self.run_tunnel_control("restart");
+                        }
+                        if theme::danger_button(ui, "停止隧道", true).clicked() {
+                            self.run_tunnel_control("stop");
+                        }
                     }
                 });
 
@@ -1383,19 +1399,42 @@ impl NexusGuiApp {
                                 );
                                 ui.end_row();
                             });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if theme::primary_button(ui, "保存手动 Token 并重启隧道", true)
+                                .clicked()
+                            {
+                                self.tunnel_mode = "token".to_string();
+                                self.tunnel_enabled = true;
+                                self.save_tunnel_form(true);
+                            }
+                            if theme::secondary_button(ui, "仅保存手动配置", true).clicked() {
+                                self.tunnel_mode = "token".to_string();
+                                self.save_tunnel_form(false);
+                            }
+                        });
                     });
                 } else {
                     ui.label(
                         RichText::new(
-                            "当前为临时域名模式：无需 Cloudflare 账号，点击上方「一键开启隧道」即可获得临时 *.trycloudflare.com 地址（每次重启变化）。若想给多台电脑分配永久固定的专属子域名，请点上方「绑定自有 Cloudflare 域名」。",
+                            "临时域名模式无需 Cloudflare 账号，点击上方「一键开启隧道」即可自动下载 cloudflared 并获取临时 *.trycloudflare.com 地址（每次重启变化）。若想给多台电脑分配永久固定的专属子域名，请切换到右侧「绑定自有 Cloudflare 域名」。",
                         )
                         .color(theme::TEXT_SECONDARY),
                     );
+                    if is_token {
+                        ui.add_space(8.0);
+                        if theme::secondary_button(ui, "切回临时域名并重启隧道", true).clicked() {
+                            self.tunnel_mode = "quick".to_string();
+                            self.tunnel_enabled = true;
+                            self.save_tunnel_form(true);
+                        }
+                    }
                 }
 
                 ui.add_space(10.0);
                 egui::CollapsingHeader::new(
-                    RichText::new("隧道程序路径与启动选项").color(theme::TEXT_SECONDARY),
+                    RichText::new("高级：cloudflared 程序路径与版本更新")
+                        .color(theme::TEXT_SECONDARY),
                 )
                 .id_salt("tunnel_bin_adv_header")
                 .show(ui, |ui| {
@@ -1411,18 +1450,30 @@ impl NexusGuiApp {
                             );
                             ui.end_row();
                         });
-                });
-
-                ui.add_space(8.0);
-                ui.checkbox(&mut self.tunnel_enabled, "启动应用时自动开启隧道");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "保存并重启隧道", true).clicked() {
-                        self.save_tunnel_form(true);
-                    }
-                    if theme::secondary_button(ui, "仅保存配置", true).clicked() {
-                        self.save_tunnel_form(false);
-                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::secondary_button(ui, "保存程序路径", true).clicked() {
+                            self.save_tunnel_form(false);
+                        }
+                        if theme::secondary_button(ui, "下载 / 更新 cloudflared", !dl.running)
+                            .clicked()
+                        {
+                            let rt = self.runtime.clone();
+                            let tx = self.ev_tx.clone();
+                            let ectx = self.egui_ctx.clone();
+                            self.rt_handle.spawn(async move {
+                                let ev = match app_service::download_tunnel_binary(&rt).await {
+                                    Ok(()) => UiEvent::Toast(
+                                        "已开始下载 cloudflared...".to_string(),
+                                        true,
+                                    ),
+                                    Err(e) => UiEvent::Toast(e, false),
+                                };
+                                let _ = tx.send(ev);
+                                ectx.request_repaint();
+                            });
+                        }
+                    });
                 });
             });
 
@@ -1746,13 +1797,13 @@ impl NexusGuiApp {
         };
     }
 
-    // ---- Tab 3: 工作区与安全 ----
-    fn render_security_tab(&mut self, ui: &mut egui::Ui) {
+    // ---- Tab 3: 工作区与命令 ----
+    fn render_workspace_tab(&mut self, ui: &mut egui::Ui) {
         let Some(snap) = self.snapshot.clone() else {
             ui.spinner();
             return;
         };
-        let dirty = self.is_security_form_dirty();
+        let dirty = self.is_workspace_form_dirty();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             // 未保存修改醒目横幅
@@ -1786,90 +1837,20 @@ impl NexusGuiApp {
                 ui.add_space(10.0);
             }
 
-            // 1. 本机身份与系统自启卡
+            // 1. 工作区目录与文件保护卡
             theme::card(ui, |ui| {
                 theme::section_title(
                     ui,
-                    "本机身份与系统行为",
-                    Some("多台电脑同时接入同一智能体时，给每台电脑起不同名称即可分别 @ 调用且不撞 Cloudflare 隧道名。"),
-                );
-                let field_w = (ui.available_width() - 220.0).clamp(180.0, 320.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("本机 MCP 名称：");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.server_name_input)
-                            .hint_text("留空默认 NexusMCP，如：书房台式机 / 公司MacBook")
-                            .desired_width(field_w),
-                    );
-                    let preview_slug = {
-                        let mut tmp = snap.config.server.clone();
-                        tmp.name = self.server_name_input.clone();
-                        tmp.server_slug()
-                    };
-                    theme::status_pill(ui, &format!("标识: {preview_slug}"), theme::ACCENT_TEXT);
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-                if ui
-                    .checkbox(&mut self.app_autostart, "登录系统后自动启动 NexusMCP")
-                    .changed()
-                {
-                    let enabled = self.app_autostart;
-                    let rt = self.runtime.clone();
-                    let tx = self.ev_tx.clone();
-                    let ectx = self.egui_ctx.clone();
-                    self.rt_handle.spawn(async move {
-                        let ev = match app_service::set_autostart(&rt, enabled).await {
-                            Ok(()) => UiEvent::Toast(
-                                if enabled {
-                                    "已开启登录自动启动".to_string()
-                                } else {
-                                    "已关闭登录自动启动".to_string()
-                                },
-                                true,
-                            ),
-                            Err(e) => UiEvent::Toast(e, false),
-                        };
-                        let _ = tx.send(ev);
-                        ectx.request_repaint();
-                    });
-                }
-                if let Some(cmd) = &snap.autostart_cmd {
-                    ui.label(
-                        RichText::new(format!("系统自启命令：{cmd}"))
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                }
-            });
-
-            ui.add_space(12.0);
-
-            // 2. 目录与网络白名单卡
-            theme::card(ui, |ui| {
-                theme::section_title(
-                    ui,
-                    "目录与 Host 安全边界",
+                    "工作区目录与文件保护",
                     Some("所有内置文件工具均严格受 PathGuard 约束，且本服务配置、令牌库与日志目录自动受运行期黑名单保护。"),
                 );
-                ui.columns(2, |cols| {
-                    cols[0].label("允许访问的白名单目录（每行一个）：");
-                    cols[0].add(
-                        egui::TextEdit::multiline(&mut self.roots_text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
-                    );
-                    cols[1].label("允许的 Host 域名（每行一个）：");
-                    cols[1].add(
-                        egui::TextEdit::multiline(&mut self.hosts_text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
+                ui.label("允许访问的白名单目录（每行一个）：");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.roots_text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.read_only, "只读模式（禁止一切写入与修改）");
@@ -1878,90 +1859,159 @@ impl NexusGuiApp {
                         ui.colored_label(theme::WARNING, "（警告：开启后绕过 .mcp_trash 回收站）");
                     }
                 });
+
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new(
+                    RichText::new("高级：允许访问的 Host 域名白名单（防 DNS Rebinding）")
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .id_salt("allowed_hosts_adv")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "每行一个域名或 IP；Cloudflare 隧道域名与 OAuth 域名由系统自动维护，通常无需手改。",
+                        )
+                        .small()
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.hosts_text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
             });
 
             ui.add_space(12.0);
 
-            // 3. 本地命令执行卡
+            // 2. 本地命令执行卡（支持三模式切换与不限超时时间）
             theme::card(ui, |ui| {
                 theme::section_title(
                     ui,
-                    "本地命令执行（高风险，默认关闭）",
-                    Some("填写程序白名单时自动启用无 shell 直启模式并禁止自定义 env；留空表示允许以当前账号执行任意命令。"),
+                    "本地命令执行（支持白名单 / 逐次弹窗授权 / 完全放行）",
+                    Some("支持按场景切换授权模式，并可选择不限超时时间等待长耗时构建/部署任务自然完成。"),
                 );
                 ui.checkbox(&mut self.exec_enabled, "允许通过鉴权的 MCP 客户端执行本地命令");
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.add_enabled_ui(self.exec_enabled, |ui| {
-                    ui.columns(2, |cols| {
-                        cols[0].label("程序白名单（每行一个原生程序裸名）：");
-                        cols[0].add(
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("执行授权模式：").color(theme::TEXT_SECONDARY));
+                        if theme::segment_button(
+                            ui,
+                            "白名单直启",
+                            self.exec_mode == ExecMode::Allowlist,
+                        )
+                        .clicked()
+                        {
+                            self.exec_mode = ExecMode::Allowlist;
+                        }
+                        if theme::segment_button(
+                            ui,
+                            "逐次人工弹窗授权",
+                            self.exec_mode == ExecMode::Approval,
+                        )
+                        .clicked()
+                        {
+                            self.exec_mode = ExecMode::Approval;
+                        }
+                        if theme::segment_button(
+                            ui,
+                            "完全放行",
+                            self.exec_mode == ExecMode::Unrestricted,
+                        )
+                        .clicked()
+                        {
+                            self.exec_mode = ExecMode::Unrestricted;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    match self.exec_mode {
+                        ExecMode::Allowlist => {
+                            ui.label(
+                                RichText::new(
+                                    "填写程序白名单时自动启用无 shell 直启并禁止自定义 env；留空时允许执行常规命令但保留内置高危词防呆拦截。",
+                                )
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        ExecMode::Approval => {
+                            ui.label(
+                                RichText::new(
+                                    "每次 AI 调用 cmd_run / cmd_start 均会在本机弹出授权确认窗（即使藏在托盘也会自动弹起），点击「允许执行」才真正运行。",
+                                )
+                                .small()
+                                .color(theme::ACCENT_TEXT),
+                            );
+                        }
+                        ExecMode::Unrestricted => {
+                            ui.label(
+                                RichText::new(
+                                    "完全放行模式：凭鉴权直接执行任意本地命令，不限制程序白名单、不触发内置高危命令拦截（仅建议可信个人环境开启）。",
+                                )
+                                .small()
+                                .color(theme::WARNING),
+                            );
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    if self.exec_mode == ExecMode::Allowlist {
+                        ui.label("程序白名单（每行一个原生程序裸名，留空放行常规命令）：");
+                        ui.add(
                             egui::TextEdit::multiline(&mut self.exec_programs_text)
                                 .font(egui::TextStyle::Monospace)
                                 .hint_text("cargo\ngit\npython\nnode")
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
                         );
-                        cols[1].label("单次命令默认超时（秒）：");
-                        cols[1].add(
-                            egui::TextEdit::singleline(&mut self.exec_timeout_text)
-                                .desired_width(100.0),
+                        ui.add_space(6.0);
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut self.exec_unlimited_timeout,
+                            "不限超时时间（等待命令自然结束，直到进程退出或客户端取消）",
                         );
                     });
-                });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "保存并热更新", true).clicked() {
-                        self.try_save_security();
-                    }
-                    if dirty && theme::secondary_button(ui, "还原", true).clicked() {
-                        self.sync_forms_from_config(&snap.config);
+                    if !self.exec_unlimited_timeout {
+                        ui.horizontal(|ui| {
+                            ui.label("单次命令默认超时（秒，1–86400）：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.exec_timeout_text)
+                                    .desired_width(100.0),
+                            );
+                        });
                     }
                 });
             });
 
             ui.add_space(12.0);
-
-            // 4. Bearer API Key 卡（自适应弹性宽度，不挤爆）
-            theme::card(ui, |ui| {
-                theme::section_title(
-                    ui,
-                    "Bearer API Key",
-                    Some("用于静态 Bearer 鉴权以及 OAuth 授权页确认；修改/重置后立即生效。"),
-                );
-                let key = &snap.config.server.api_key;
-                let shown = if self.show_api_key {
-                    key.clone()
-                } else {
-                    mask_api_key(key)
-                };
-                let key_w = (ui.available_width() - 250.0).clamp(160.0, 440.0);
-                ui.horizontal_wrapped(|ui| {
-                    theme::selectable_readonly_line(ui, &shown, key_w);
-                    if theme::secondary_button(
-                        ui,
-                        if self.show_api_key { "隐藏" } else { "显示" },
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.show_api_key = !self.show_api_key;
-                    }
-                    if theme::secondary_button(ui, "复制密钥", true).clicked()
-                        && crate::tray::copy_to_clipboard(key)
-                    {
-                        self.show_toast("已复制 API Key", true);
-                    }
-                    if theme::danger_button(ui, "重置密钥", true).clicked() {
-                        self.confirm_reset_key_modal = true;
-                    }
-                });
+            // 页面级统一保存操作条（清晰作用于上方「工作区目录」与「本地命令执行」全部配置）
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "保存工作区与命令配置并热更新", true).clicked() {
+                    self.try_save_security();
+                }
+                if dirty && theme::secondary_button(ui, "还原修改", true).clicked() {
+                    self.sync_forms_from_config(&snap.config);
+                    self.show_toast("已还原为当前生效配置", true);
+                }
             });
         });
     }
 
     fn try_save_security(&mut self) {
-        if self.exec_enabled && !self.prev_exec_enabled {
+        let entering_high_risk = self.exec_enabled
+            && match self.exec_mode {
+                ExecMode::Approval => false,
+                ExecMode::Unrestricted => {
+                    !self.prev_exec_enabled || self.prev_exec_mode != ExecMode::Unrestricted
+                }
+                ExecMode::Allowlist => !self.prev_exec_enabled,
+            };
+        if entering_high_risk {
             self.confirm_exec_modal = true;
         } else {
             self.commit_save_security();
@@ -1969,20 +2019,25 @@ impl NexusGuiApp {
     }
 
     fn commit_save_security(&mut self) {
-        let timeout: u64 = match self.exec_timeout_text.trim().parse::<u64>() {
-            Ok(v) if (1..=3600).contains(&v) => v,
-            _ => {
-                self.show_toast("命令默认超时必须是 1 到 3600 之间的正整数（秒）", false);
-                return;
+        let timeout: u64 = if self.exec_unlimited_timeout {
+            0
+        } else {
+            match self.exec_timeout_text.trim().parse::<u64>() {
+                Ok(v) if (1..=86_400).contains(&v) => v,
+                _ => {
+                    self.show_toast("命令默认超时必须是 1 到 86400 之间的正整数（秒）", false);
+                    return;
+                }
             }
         };
         let params = SaveMcpSecurityParams {
-            server_name: self.server_name_input.clone(),
             allowed_roots: self.roots_text.lines().map(str::to_string).collect(),
             allowed_hosts: self.hosts_text.lines().map(str::to_string).collect(),
             read_only: self.read_only,
             allow_permanent_delete: self.allow_permanent_delete,
             exec_enabled: self.exec_enabled,
+            exec_mode: self.exec_mode,
+            exec_unlimited_timeout: self.exec_unlimited_timeout,
             exec_timeout_secs: timeout,
             exec_allowed_programs: self
                 .exec_programs_text
@@ -2191,7 +2246,44 @@ impl NexusGuiApp {
 
             ui.add_space(12.0);
 
-            // 2. 配置文件代码生成器（默认脱敏预览，复制自动填真实密钥）
+            // 2. Bearer API Key 鉴权密钥卡（归属于客户端接入与鉴权闭环）
+            theme::card(ui, |ui| {
+                theme::section_title(
+                    ui,
+                    "Bearer API Key（静态鉴权与 OAuth 授权确认密钥）",
+                    Some("用于静态 Bearer 鉴权以及 OAuth 授权页身份确认；重置后立即生效。"),
+                );
+                let shown = if self.show_api_key {
+                    real_key.clone()
+                } else {
+                    mask_api_key(&real_key)
+                };
+                let key_w = (ui.available_width() - 250.0).clamp(160.0, 440.0);
+                ui.horizontal_wrapped(|ui| {
+                    theme::selectable_readonly_line(ui, &shown, key_w);
+                    if theme::secondary_button(
+                        ui,
+                        if self.show_api_key { "隐藏" } else { "显示" },
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.show_api_key = !self.show_api_key;
+                    }
+                    if theme::secondary_button(ui, "复制密钥", true).clicked()
+                        && crate::tray::copy_to_clipboard(&real_key)
+                    {
+                        self.show_toast("已复制 API Key", true);
+                    }
+                    if theme::danger_button(ui, "重置密钥", true).clicked() {
+                        self.confirm_reset_key_modal = true;
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // 3. 配置文件代码生成器（默认脱敏预览，复制自动填真实密钥）
             theme::card(ui, |ui| {
                 theme::section_title(
                     ui,
@@ -2282,9 +2374,278 @@ impl NexusGuiApp {
         });
     }
 
+    // ---- Tab 6: 系统设置 ----
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(snap) = self.snapshot.clone() else {
+            ui.spinner();
+            return;
+        };
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. 本机实例身份卡（自带独立保存按钮）
+            theme::card(ui, |ui| {
+                theme::section_title(
+                    ui,
+                    "本机 MCP 实例名称",
+                    Some("多台电脑同时接入同一智能体时，给每台电脑起不同名称即可分别 @ 调用，并自动隔离 Cloudflare 隧道名。"),
+                );
+                let field_w = (ui.available_width() - 290.0).clamp(180.0, 320.0);
+                let name_dirty = self.server_name_input.trim() != snap.config.server.name.trim();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("本机名称：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.server_name_input)
+                            .hint_text("留空默认 NexusMCP，如：书房台式机 / 公司MacBook")
+                            .desired_width(field_w),
+                    );
+                    let preview_slug = {
+                        let mut tmp = snap.config.server.clone();
+                        tmp.name = self.server_name_input.clone();
+                        tmp.server_slug()
+                    };
+                    theme::status_pill(ui, &format!("标识: {preview_slug}"), theme::ACCENT_TEXT);
+                    if theme::primary_button(ui, "保存名称", name_dirty).clicked() {
+                        let new_name = self.server_name_input.clone();
+                        let rt = self.runtime.clone();
+                        let tx = self.ev_tx.clone();
+                        let ectx = self.egui_ctx.clone();
+                        self.rt_handle.spawn(async move {
+                            let ev = match app_service::save_server_name(&rt, new_name).await {
+                                Ok(d) => UiEvent::Toast(format!("本机 MCP 名称已更新为「{d}」"), true),
+                                Err(e) => UiEvent::Toast(e, false),
+                            };
+                            let _ = tx.send(ev);
+                            ectx.request_repaint();
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // 2. 启动与运行行为卡（勾选即刻热生效）
+            theme::card(ui, |ui| {
+                theme::section_title(
+                    ui,
+                    "启动与托盘行为",
+                    Some("所有开关勾选后立即保存生效；关闭窗口默认最小化到系统托盘保持后台服务在线。"),
+                );
+                if ui
+                    .checkbox(&mut self.app_autostart, "登录系统后自动启动 NexusMCP")
+                    .changed()
+                {
+                    let enabled = self.app_autostart;
+                    let rt = self.runtime.clone();
+                    let tx = self.ev_tx.clone();
+                    let ectx = self.egui_ctx.clone();
+                    self.rt_handle.spawn(async move {
+                        let ev = match app_service::set_autostart(&rt, enabled).await {
+                            Ok(()) => UiEvent::Toast(
+                                if enabled {
+                                    "已开启登录自动启动".to_string()
+                                } else {
+                                    "已关闭登录自动启动".to_string()
+                                },
+                                true,
+                            ),
+                            Err(e) => UiEvent::Toast(e, false),
+                        };
+                        let _ = tx.send(ev);
+                        ectx.request_repaint();
+                    });
+                }
+                if let Some(cmd) = &snap.autostart_cmd {
+                    ui.label(
+                        RichText::new(format!("系统自启命令：{cmd}"))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(&mut self.tunnel_enabled, "启动应用时自动开启 Cloudflare 隧道")
+                    .changed()
+                {
+                    let enabled = self.tunnel_enabled;
+                    let rt = self.runtime.clone();
+                    let tx = self.ev_tx.clone();
+                    let ectx = self.egui_ctx.clone();
+                    self.rt_handle.spawn(async move {
+                        let ev = match app_service::set_tunnel_autostart(&rt, enabled).await {
+                            Ok(()) => UiEvent::Toast(
+                                if enabled {
+                                    "已开启：下次启动应用将自动拉起隧道".to_string()
+                                } else {
+                                    "已关闭：启动应用时不自动拉起隧道".to_string()
+                                },
+                                true,
+                            ),
+                            Err(e) => UiEvent::Toast(e, false),
+                        };
+                        let _ = tx.send(ev);
+                        ectx.request_repaint();
+                    });
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // 3. 版本与更新卡
+            theme::card(ui, |ui| {
+                theme::section_title(
+                    ui,
+                    "版本与更新",
+                    Some("自动检测 GitHub Releases 官方发布版本，支持 Windows / macOS / Linux。"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("当前版本：v{}", updater::current_version()))
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    if let Some(info) = &self.update_info {
+                        if info.has_update {
+                            theme::status_pill(
+                                ui,
+                                &format!("发现新版本 {}", info.tag_name),
+                                theme::SUCCESS,
+                            );
+                        } else {
+                            theme::status_pill(ui, "已是最新版本", theme::TEXT_SECONDARY);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if self.update_checking {
+                        ui.spinner();
+                    }
+                    if theme::primary_button(
+                        ui,
+                        if self.update_checking {
+                            "正在检查更新..."
+                        } else {
+                            "检查新版本"
+                        },
+                        !self.update_checking,
+                    )
+                    .clicked()
+                    {
+                        self.request_update_check(true);
+                    }
+                    let release_url = self
+                        .update_info
+                        .as_ref()
+                        .map(|i| i.html_url.clone())
+                        .unwrap_or_else(|| updater::RELEASES_PAGE_URL.to_string());
+                    if theme::secondary_button(ui, "打开 GitHub Releases ↗", true).clicked() {
+                        if let Err(e) = open_url_in_browser(&release_url) {
+                            self.show_toast(format!("打开浏览器失败: {e}"), false);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // 4. 本地配置与路径信息卡
+            theme::card(ui, |ui| {
+                theme::section_title(
+                    ui,
+                    "本地配置与运行信息",
+                    Some("便于排查问题、备份 config.toml 或手动迁移配置。"),
+                );
+                let cfg_path = self.runtime.config_path.display().to_string();
+                let exe_path = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "nexus-mcp".to_string());
+                let w = (ui.available_width() - 120.0).max(180.0);
+                egui::Grid::new("settings_paths_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("配置文件：");
+                        theme::selectable_readonly_line(ui, &cfg_path, w);
+                        ui.end_row();
+
+                        ui.label("程序路径：");
+                        theme::selectable_readonly_line(ui, &exe_path, w);
+                        ui.end_row();
+
+                        ui.label("MCP 监听：");
+                        theme::selectable_readonly_line(ui, &snap.config.server.bind, w.min(260.0));
+                        ui.end_row();
+                    });
+            });
+        });
+    }
+
     // ---- 全部居中带遮罩模态弹窗（均支持 Esc 快捷关闭） ----
     fn render_modals(&mut self, ctx: &egui::Context) {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        // 0. 最高优先级：逐次人工弹窗授权模式下的命令审批弹窗
+        let pending_approvals = self.runtime.exec_plugin.pending_approvals();
+        if let Some(req) = pending_approvals.first() {
+            let total = pending_approvals.len();
+            let title = if total > 1 {
+                format!("命令执行授权请求（待审批 1 / {total}）")
+            } else {
+                "命令执行授权请求".to_string()
+            };
+            let req_id = req.id;
+            let waited_secs = req.created_at.elapsed().as_secs();
+            let mut decision: Option<bool> = if esc { Some(false) } else { None };
+            theme::modal_window(ctx, "modal_cmd_approval", &title, 580.0, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    theme::status_pill(ui, &req.kind, theme::ACCENT_TEXT);
+                    theme::status_pill(ui, &format!("Shell: {}", req.shell), theme::TEXT_SECONDARY);
+                    ui.label(
+                        RichText::new(format!("已等待 {waited_secs} 秒"))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("工作目录：").small().color(theme::TEXT_SECONDARY));
+                theme::selectable_readonly_line(ui, &req.cwd, ui.available_width());
+                ui.add_space(6.0);
+                ui.label(RichText::new("待执行命令：").small().color(theme::TEXT_SECONDARY));
+                theme::selectable_readonly_code(ui, &req.command, 4);
+                if !req.env_keys.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("附加环境变量键：{}", req.env_keys.join(", ")))
+                            .small()
+                            .color(theme::WARNING),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "允许执行", true).clicked() {
+                        decision = Some(true);
+                    }
+                    if theme::danger_button(ui, "拒绝 (Esc)", true).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+            if let Some(allow) = decision {
+                self.runtime.exec_plugin.resolve_approval(req_id, allow);
+                self.show_toast(
+                    if allow {
+                        "已授权执行该命令"
+                    } else {
+                        "已拒绝执行该命令"
+                    },
+                    allow,
+                );
+            }
+            // 有待审批命令时保持高频刷新等待时长并优先响应审批，不叠加其他弹窗
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
 
         // 1. 新增 / 编辑外部 MCP（提交前同步预校验，失败绝不关窗丢数据）
         if self.ext_editor.open {
@@ -2535,19 +2896,25 @@ impl NexusGuiApp {
         if self.confirm_exec_modal {
             let mut close_now = esc;
             if esc {
-                self.exec_enabled = false;
+                self.exec_enabled = self.prev_exec_enabled;
+                self.exec_mode = self.prev_exec_mode;
             }
             theme::modal_window(ctx, "modal_confirm_exec", "确认开启本地命令执行", 460.0, |ui| {
                 let has_wl = self
                     .exec_programs_text
                     .lines()
                     .any(|l| !l.trim().is_empty());
-                if has_wl {
+                if self.exec_mode == ExecMode::Unrestricted {
+                    ui.colored_label(
+                        theme::WARNING,
+                        "已选择「完全放行」模式：开启后任何通过鉴权的 MCP 客户端均可直接执行任意本地命令，不受白名单与内置高危黑名单限制！建议仅在个人可信环境下开启。",
+                    );
+                } else if has_wl {
                     ui.label("已配置程序白名单：将采用无 shell 直启模式并禁止自定义环境变量。");
                 } else {
                     ui.colored_label(
                         theme::WARNING,
-                        "未配置程序白名单：开启后任何通过鉴权的 MCP 客户端都能以当前系统账号在本机执行任意命令（经隧道可从公网触发）！",
+                        "未配置程序白名单：开启后任何通过鉴权的 MCP 客户端都能以当前系统账号在本机执行常规命令（经隧道可从公网触发）！如需逐条确认，可选择「逐次人工弹窗授权」模式。",
                     );
                 }
                 ui.add_space(12.0);
@@ -2557,7 +2924,8 @@ impl NexusGuiApp {
                         self.commit_save_security();
                     }
                     if theme::secondary_button(ui, "取消", true).clicked() {
-                        self.exec_enabled = false;
+                        self.exec_enabled = self.prev_exec_enabled;
+                        self.exec_mode = self.prev_exec_mode;
                         close_now = true;
                     }
                 });
@@ -2743,9 +3111,10 @@ impl eframe::App for NexusGuiApp {
                 match self.tab {
                     Tab::Tunnel => self.render_tunnel_tab(ui),
                     Tab::ExternalMcp => self.render_external_mcp_tab(ui),
-                    Tab::Security => self.render_security_tab(ui),
-                    Tab::Trash => self.render_trash_tab(ui),
+                    Tab::Workspace => self.render_workspace_tab(ui),
                     Tab::Connect => self.render_connect_tab(ui),
+                    Tab::Trash => self.render_trash_tab(ui),
+                    Tab::Settings => self.render_settings_tab(ui),
                 }
             });
 
@@ -2763,6 +3132,7 @@ impl eframe::App for NexusGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.runtime.exec_plugin.reject_all_approvals();
         self.cancel.cancel();
     }
 }

@@ -1,7 +1,9 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use nexus_core::process_guard;
-use nexus_core::{AccessMode, ToolAnnotations, ToolContext, ToolDefinition, ToolPlugin, ToolResult};
+use nexus_core::{
+    AccessMode, ExecMode, ToolAnnotations, ToolContext, ToolDefinition, ToolPlugin, ToolResult,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -11,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -90,10 +92,46 @@ struct BgProcess {
     child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
 }
 
+/// 待本地用户授权确认的命令请求（用于 `ExecMode::Approval` 逐次弹窗授权模式）
+#[derive(Debug, Clone)]
+pub struct PendingCommandApproval {
+    pub id: u64,
+    /// 工具类型（`"cmd_run"` 或 `"cmd_start"`）
+    pub kind: String,
+    pub command: String,
+    pub cwd: String,
+    pub shell: String,
+    pub env_keys: Vec<String>,
+    pub created_at: Instant,
+}
+
+struct PendingApprovalEntry {
+    info: PendingCommandApproval,
+    responder: oneshot::Sender<bool>,
+}
+
+/// 当等待授权的 Future 被客户端取消或提前丢弃时，自动清理队列中的陈旧弹窗条目
+struct ApprovalQueueGuard {
+    id: u64,
+    queue: Arc<Mutex<Vec<PendingApprovalEntry>>>,
+}
+
+impl Drop for ApprovalQueueGuard {
+    fn drop(&mut self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|e| e.info.id != self.id);
+    }
+}
+
+type ApprovalNotifyCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub struct ExecPlugin {
     run_limiter: Arc<Semaphore>,
     next_id: AtomicU64,
+    next_approval_id: AtomicU64,
     bg_processes: Arc<tokio::sync::Mutex<HashMap<String, Arc<BgProcess>>>>,
+    pending_approvals: Arc<Mutex<Vec<PendingApprovalEntry>>>,
+    approval_notify: Arc<Mutex<Option<ApprovalNotifyCallback>>>,
     job: Option<process_guard::ProcessGroupGuard>,
 }
 
@@ -102,8 +140,106 @@ impl ExecPlugin {
         Self {
             run_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
             next_id: AtomicU64::new(1),
+            next_approval_id: AtomicU64::new(1),
             bg_processes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_approvals: Arc::new(Mutex::new(Vec::new())),
+            approval_notify: Arc::new(Mutex::new(None)),
             job: process_guard::create_kill_on_close_guard(),
+        }
+    }
+
+    /// 注册桌面 GUI 授权唤醒回调：收到新命令请求时自动拉起/聚焦窗口并重绘
+    pub fn set_approval_notify(&self, cb: ApprovalNotifyCallback) {
+        *self.approval_notify.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    /// 查询当前等待本地用户确认的命令列表
+    pub fn pending_approvals(&self) -> Vec<PendingCommandApproval> {
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| e.info.clone())
+            .collect()
+    }
+
+    /// 本地用户点击「允许执行」或「拒绝」时回传审批结果
+    pub fn resolve_approval(&self, id: u64, approved: bool) -> bool {
+        let entry = {
+            let mut q = self.pending_approvals.lock().unwrap_or_else(|e| e.into_inner());
+            q.iter().position(|e| e.info.id == id).map(|idx| q.remove(idx))
+        };
+        if let Some(entry) = entry {
+            let _ = entry.responder.send(approved);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 拒绝所有挂起中的命令授权（用于关闭命令执行功能或退出应用时快速释放等待中的 MCP 调用）
+    pub fn reject_all_approvals(&self) {
+        let entries: Vec<PendingApprovalEntry> = {
+            let mut q = self.pending_approvals.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for entry in entries {
+            let _ = entry.responder.send(false);
+        }
+    }
+
+    async fn await_user_approval(
+        &self,
+        kind: &str,
+        command: &str,
+        cwd: &std::path::Path,
+        shell: &str,
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        let notify = self
+            .approval_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(notify) = notify else {
+            return Err(anyhow!(
+                "当前处于「逐次人工弹窗授权」模式，但未检测到桌面控制台（无头 serve / stdio 模式无法弹窗确认）；请通过桌面控制台运行，或在 config.toml 中将 exec.mode 改为 allowlist / unrestricted"
+            ));
+        };
+
+        let id = self.next_approval_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let mut env_keys: Vec<String> = env
+            .keys()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        env_keys.sort();
+
+        {
+            let mut q = self.pending_approvals.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(PendingApprovalEntry {
+                info: PendingCommandApproval {
+                    id,
+                    kind: kind.to_string(),
+                    command: command.to_string(),
+                    cwd: cwd.display().to_string(),
+                    shell: shell.to_string(),
+                    env_keys,
+                    created_at: Instant::now(),
+                },
+                responder: tx,
+            });
+        }
+        let _guard = ApprovalQueueGuard {
+            id,
+            queue: Arc::clone(&self.pending_approvals),
+        };
+        notify();
+
+        match rx.await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(anyhow!("本地用户已拒绝执行该命令")),
         }
     }
 
@@ -195,7 +331,7 @@ impl ToolPlugin for ExecPlugin {
         vec![
             ToolDefinition {
                 name: "cmd_run".into(),
-                description: "在白名单目录内静默执行本地命令并等待完成（支持超时强杀进程树、输出字节上限截断、程序白名单与高危命令拦截；需在配置或 Web UI 中开启）。".into(),
+                description: "在白名单目录内执行本地命令并等待完成（支持白名单直启 / 逐次人工弹窗授权 / 完全放行三种模式，支持不限超时或按秒超时强杀进程树；需在桌面控制台「工作区与安全」或 config.toml 中开启）。".into(),
                 annotations: Some(ToolAnnotations {
                     title: Some("执行本地命令".into()),
                     read_only_hint: Some(false),
@@ -222,8 +358,8 @@ impl ToolPlugin for ExecPlugin {
                         },
                         "timeout_secs": {
                             "type": "integer",
-                            "minimum": 1,
-                            "description": "超时时间（秒），受服务端 max_timeout_secs 上限约束"
+                            "minimum": 0,
+                            "description": "超时时间（秒）；设为 0 或留空且服务端不限超时时等待命令自然结束，否则受服务端 max_timeout_secs 上限约束"
                         },
                         "env": {
                             "type": "object",
@@ -293,7 +429,7 @@ impl ToolPlugin for ExecPlugin {
     async fn call_tool(&self, name: &str, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
         if !ctx.exec.enabled {
             return Ok(ToolResult::err_text(
-                "命令执行功能未开启（exec.enabled = false），请在本地 Web 管理界面「MCP 与安全」页或 config.toml 中开启",
+                "命令执行功能未开启（exec.enabled = false），请在桌面控制台「工作区与安全」页或 config.toml 中开启",
             ));
         }
         let res = match name {
@@ -323,12 +459,16 @@ impl ExecPlugin {
         let (abs_cwd, shell, mut cmd) =
             prepare_command(ctx, &req.command, req.cwd.as_deref(), req.shell.as_deref(), &req.env)?;
 
-        let max_timeout = ctx.exec.max_timeout_secs.max(1);
-        let default_timeout = ctx.exec.default_timeout_secs.clamp(1, max_timeout);
-        let timeout_secs = req
-            .timeout_secs
-            .unwrap_or(default_timeout)
-            .clamp(1, max_timeout);
+        if ctx.exec.mode == ExecMode::Approval {
+            self.await_user_approval("cmd_run", req.command.trim(), &abs_cwd, &shell, &req.env)
+                .await?;
+        }
+
+        let timeout_dur = resolve_timeout(
+            req.timeout_secs,
+            ctx.exec.default_timeout_secs,
+            ctx.exec.max_timeout_secs,
+        );
         let max_output = ctx.exec.max_output_bytes.max(1024);
 
         let started = Instant::now();
@@ -351,22 +491,32 @@ impl ExecPlugin {
         let stdout_task = tokio::spawn(read_capped(stdout_pipe, max_output));
         let stderr_task = tokio::spawn(read_capped(stderr_pipe, max_output));
 
-        let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
-
-        let (exit_code, success, timed_out) = match wait_res {
-            Ok(Ok(status)) => {
-                tree_guard.disarm();
-                (status.code(), status.success(), false)
-            }
-            Ok(Err(e)) => {
-                tree_guard.disarm();
-                return Err(anyhow!("等待子进程退出失败: {e}"));
-            }
-            Err(_) => {
-                kill_process_tree(pid, &mut child).await;
-                tree_guard.disarm();
-                (None, false, true)
-            }
+        let (exit_code, success, timed_out) = match timeout_dur {
+            Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
+                Ok(Ok(status)) => {
+                    tree_guard.disarm();
+                    (status.code(), status.success(), false)
+                }
+                Ok(Err(e)) => {
+                    tree_guard.disarm();
+                    return Err(anyhow!("等待子进程退出失败: {e}"));
+                }
+                Err(_) => {
+                    kill_process_tree(pid, &mut child).await;
+                    tree_guard.disarm();
+                    (None, false, true)
+                }
+            },
+            None => match child.wait().await {
+                Ok(status) => {
+                    tree_guard.disarm();
+                    (status.code(), status.success(), false)
+                }
+                Err(e) => {
+                    tree_guard.disarm();
+                    return Err(anyhow!("等待子进程退出失败: {e}"));
+                }
+            },
         };
 
         // 超时强杀后最多再等 2 秒回收残留输出，防止孤儿进程占着管道不关闭
@@ -407,6 +557,11 @@ impl ExecPlugin {
         let req: StartCmdArgs = serde_json::from_value(args)?;
         let (abs_cwd, shell, mut cmd) =
             prepare_command(ctx, &req.command, req.cwd.as_deref(), req.shell.as_deref(), &req.env)?;
+
+        if ctx.exec.mode == ExecMode::Approval {
+            self.await_user_approval("cmd_start", req.command.trim(), &abs_cwd, &shell, &req.env)
+                .await?;
+        }
 
         // 先检查运行中后台任务上限
         {
@@ -600,7 +755,7 @@ fn prepare_command(
 ) -> Result<(std::path::PathBuf, String, Command)> {
     if !ctx.exec.enabled {
         return Err(anyhow!(
-            "命令执行功能未开启（exec.enabled = false），请在本地 Web 管理界面「MCP 与安全」页或 config.toml 中开启"
+            "命令执行功能未开启（exec.enabled = false），请在桌面控制台「工作区与安全」页或 config.toml 中开启"
         ));
     }
     let command = raw_command.trim();
@@ -619,11 +774,22 @@ fn prepare_command(
         return Err(anyhow!("工作目录不存在或不是目录: {}", abs_cwd.display()));
     }
 
-    let direct_argv = check_command_policy(
-        command,
-        &ctx.exec.allowed_programs,
-        &ctx.exec.extra_denied_patterns,
-    )?;
+    let direct_argv = match ctx.exec.mode {
+        ExecMode::Allowlist => check_command_policy(
+            command,
+            &ctx.exec.allowed_programs,
+            &ctx.exec.extra_denied_patterns,
+        )?,
+        ExecMode::Approval => {
+            // 逐次人工弹窗授权模式：保留用户自定义的额外黑名单，其余交由人工弹窗逐条审阅
+            check_extra_denied(command, &ctx.exec.extra_denied_patterns)?;
+            None
+        }
+        ExecMode::Unrestricted => {
+            // 完全放行模式：凭鉴权直接放行，不触发白名单与内置高危黑名单拦截
+            None
+        }
+    };
 
     // 若配置了程序白名单，则禁止经过 shell，按参数直接启动目标可执行文件，
     // 彻底杜绝 `;` / `|` / `&&` / `$(...)` 等 shell 拼接绕过，同时禁止自定义环境变量防止 PATH/工具链劫持。
@@ -790,6 +956,47 @@ async fn kill_process_tree(pid: Option<u32>, child: &mut tokio::process::Child) 
     let _ = child.wait().await;
 }
 
+/// 计算本次命令的有效超时时间：`None` 表示不限超时时间，等待进程自然结束。
+fn resolve_timeout(
+    requested: Option<u64>,
+    default_timeout_secs: u64,
+    max_timeout_secs: u64,
+) -> Option<Duration> {
+    let raw = match requested {
+        Some(0) => {
+            // 显式请求不限超时：当服务端未设置上限（max == 0）或默认不限（default == 0）时允许不限超时
+            if max_timeout_secs == 0 || default_timeout_secs == 0 {
+                return None;
+            }
+            max_timeout_secs
+        }
+        Some(v) => v,
+        None => {
+            if default_timeout_secs == 0 {
+                return None;
+            }
+            default_timeout_secs
+        }
+    };
+    let secs = if max_timeout_secs == 0 {
+        raw.max(1)
+    } else {
+        raw.clamp(1, max_timeout_secs)
+    };
+    Some(Duration::from_secs(secs))
+}
+
+fn check_extra_denied(command: &str, extra_denied_patterns: &[String]) -> Result<()> {
+    let lower = command.to_ascii_lowercase();
+    for pat in extra_denied_patterns {
+        let p = pat.trim();
+        if !p.is_empty() && lower.contains(&p.to_ascii_lowercase()) {
+            return Err(anyhow!("命令命中自定义拦截规则，已拒绝执行: {p}"));
+        }
+    }
+    Ok(())
+}
+
 /// 命令策略校验：内置高危拦截 + 用户黑名单 + 可选程序白名单。
 /// 当配置了程序白名单时返回 `Ok(Some(argv))` 供无 shell 直启复用。
 fn check_command_policy(
@@ -803,12 +1010,7 @@ fn check_command_policy(
             return Err(anyhow!("命令命中内置高危拦截规则，已拒绝执行: {pat}"));
         }
     }
-    for pat in extra_denied_patterns {
-        let p = pat.trim();
-        if !p.is_empty() && lower.contains(&p.to_ascii_lowercase()) {
-            return Err(anyhow!("命令命中自定义拦截规则，已拒绝执行: {p}"));
-        }
-    }
+    check_extra_denied(command, extra_denied_patterns)?;
 
     if !allowed_programs.is_empty() {
         let argv = split_argv_strict(command)?;
@@ -1054,5 +1256,110 @@ mod tests {
             .unwrap();
         let kv = parse_json_result(&killed);
         assert_eq!(kv["killed"], true);
+    }
+
+    #[test]
+    fn resolve_timeout_supports_unlimited_and_capped_modes() {
+        // 默认不限超时（default = 0, max = 0）
+        assert_eq!(resolve_timeout(None, 0, 0), None);
+        assert_eq!(resolve_timeout(Some(0), 0, 0), None);
+        assert_eq!(resolve_timeout(Some(120), 0, 0), Some(Duration::from_secs(120)));
+
+        // 有默认超时、不限上限（default = 60, max = 0）
+        assert_eq!(resolve_timeout(None, 60, 0), Some(Duration::from_secs(60)));
+        assert_eq!(resolve_timeout(Some(0), 60, 0), None);
+        assert_eq!(resolve_timeout(Some(9999), 60, 0), Some(Duration::from_secs(9999)));
+
+        // 有上限（default = 60, max = 300）
+        assert_eq!(resolve_timeout(None, 60, 300), Some(Duration::from_secs(60)));
+        assert_eq!(resolve_timeout(Some(0), 60, 300), Some(Duration::from_secs(300)));
+        assert_eq!(resolve_timeout(Some(900), 60, 300), Some(Duration::from_secs(300)));
+    }
+
+    #[tokio::test]
+    async fn approval_mode_requires_explicit_user_decision_and_unrestricted_bypasses_allowlist() {
+        let dir = tempdir().unwrap();
+        let plugin = Arc::new(ExecPlugin::new());
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+
+        // 1. 逐次人工弹窗授权模式：无桌面回调时安全拒绝（fail-closed）
+        let ctx_approval = make_ctx(
+            dir.path(),
+            false,
+            ExecConfig {
+                enabled: true,
+                mode: ExecMode::Approval,
+                default_timeout_secs: 0,
+                max_timeout_secs: 0,
+                ..Default::default()
+            },
+        );
+        let err = plugin
+            .run_command(json!({ "command": "echo hi", "shell": shell }), &ctx_approval)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("未检测到桌面控制台"));
+
+        // 2. 注册桌面唤醒回调：允许后成功执行（且支持不限超时）
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let n_cb = Arc::clone(&notify);
+        plugin.set_approval_notify(Arc::new(move || n_cb.notify_one()));
+
+        let p_run = Arc::clone(&plugin);
+        let ctx_clone = ctx_approval.clone();
+        let handle = tokio::spawn(async move {
+            p_run
+                .run_command(json!({ "command": "echo approved-ok", "shell": shell }), &ctx_clone)
+                .await
+        });
+        notify.notified().await;
+        let list = plugin.pending_approvals();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].command, "echo approved-ok");
+        assert!(plugin.resolve_approval(list[0].id, true));
+
+        let res = handle.await.unwrap().unwrap();
+        let v = parse_json_result(&res);
+        assert_eq!(v["success"], true);
+        assert!(v["stdout"].as_str().unwrap().contains("approved-ok"));
+
+        // 3. 拒绝时直接拦截不执行
+        let p_deny = Arc::clone(&plugin);
+        let ctx_clone2 = ctx_approval.clone();
+        let deny_handle = tokio::spawn(async move {
+            p_deny
+                .run_command(json!({ "command": "echo should-not-run", "shell": shell }), &ctx_clone2)
+                .await
+        });
+        notify.notified().await;
+        let list2 = plugin.pending_approvals();
+        assert_eq!(list2.len(), 1);
+        assert!(plugin.resolve_approval(list2[0].id, false));
+        let deny_err = deny_handle.await.unwrap().unwrap_err();
+        assert!(format!("{deny_err:#}").contains("拒绝"));
+
+        // 4. 完全放行模式：即使配置了 allowed_programs 也直接放行任意命令
+        let ctx_unrestricted = make_ctx(
+            dir.path(),
+            false,
+            ExecConfig {
+                enabled: true,
+                mode: ExecMode::Unrestricted,
+                default_timeout_secs: 0,
+                max_timeout_secs: 0,
+                allowed_programs: vec!["only_this".into()],
+                ..Default::default()
+            },
+        );
+        let res = plugin
+            .run_command(
+                json!({ "command": "echo free-pass", "shell": shell }),
+                &ctx_unrestricted,
+            )
+            .await
+            .unwrap();
+        let v = parse_json_result(&res);
+        assert_eq!(v["success"], true);
+        assert!(v["stdout"].as_str().unwrap().contains("free-pass"));
     }
 }

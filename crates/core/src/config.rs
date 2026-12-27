@@ -260,28 +260,44 @@ pub fn parse_mcp_servers_json(raw: &str) -> Result<BTreeMap<String, ExternalMcpS
     Ok(out)
 }
 
-/// 本地命令执行配置（`cmd_run` 工具）：默认关闭，可在 Web UI 中一键热开关。
+/// 本地命令执行授权模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecMode {
+    /// 白名单直启 / 常规保护模式（配置 allowed_programs 时无 shell 直启并禁用自定义 env；留空时保留高危黑名单）
+    #[default]
+    Allowlist,
+    /// 逐次人工弹窗授权模式：每次 AI 执行命令都需在本地桌面控制台点击「允许」后执行
+    Approval,
+    /// 完全放行模式：凭鉴权直接执行任意本地命令，不限制白名单也不触发内置高危命令黑名单
+    Unrestricted,
+}
+
+/// 本地命令执行配置（`cmd_run` / `cmd_start` 工具）：默认关闭，可在桌面控制台一键热开关。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExecConfig {
     /// 是否允许 MCP 客户端执行本地命令（默认 false）
     #[serde(default)]
     pub enabled: bool,
+    /// 命令执行模式（allowlist / approval / unrestricted）
+    #[serde(default)]
+    pub mode: ExecMode,
     /// 只读模式（filesystem.read_only = true）下是否仍允许执行命令（默认 false）
     #[serde(default)]
     pub allow_in_read_only: bool,
-    /// 单次命令默认超时时间（秒）
+    /// 单次命令默认超时时间（秒）；设为 0 表示不限超时时间
     #[serde(default = "default_exec_timeout_secs")]
     pub default_timeout_secs: u64,
-    /// 单次命令允许的最大超时时间（秒）
+    /// 单次命令允许的最大超时时间（秒）；设为 0 表示不限上限
     #[serde(default = "default_exec_max_timeout_secs")]
     pub max_timeout_secs: u64,
     /// stdout / stderr 单流最大保留字节数（超出截断并标记 truncated）
     #[serde(default = "default_exec_max_output_bytes")]
     pub max_output_bytes: usize,
-    /// 可选程序白名单（非空时仅允许命令首词在此列表内，如 ["cargo", "git", "npm"]）
+    /// 可选程序白名单（仅 allowlist 模式生效：非空时仅允许命令首词在此列表内，如 ["cargo", "git", "npm"]）
     #[serde(default)]
     pub allowed_programs: Vec<String>,
-    /// 额外禁止的命令子串（不区分大小写，与内置高危拦截规则合并生效）
+    /// 额外禁止的命令子串（不区分大小写）
     #[serde(default)]
     pub extra_denied_patterns: Vec<String>,
 }
@@ -290,6 +306,7 @@ impl Default for ExecConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: ExecMode::Allowlist,
             allow_in_read_only: false,
             default_timeout_secs: default_exec_timeout_secs(),
             max_timeout_secs: default_exec_max_timeout_secs(),
@@ -974,7 +991,7 @@ public_url = "https://mcp.example.com/"
         assert!(cfg.tunnel.enabled);
         assert!(cfg.tunnel.is_token_mode());
         assert_eq!(cfg.tunnel.token, "tok-123");
-        assert_eq!(cfg.tunnel.binary, PathBuf::from("./cloudflared.exe"));
+        assert_eq!(cfg.tunnel.binary, default_tunnel_binary());
         assert!(!cfg.autostart, "开机自启默认关闭");
 
         cfg.save(&path).unwrap();
