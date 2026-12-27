@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/png" href="/icon.png" />
+<title>{{SERVER_NAME}} 授权</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: #0f1117; color: #e6eaf2; padding: 20px;
+  }
+  .card { width: 100%; max-width: 460px; background: #181c26; border: 1px solid #2a3040; border-radius: 12px; padding: 28px; }
+  .head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+  .head img { width: 32px; height: 32px; border-radius: 8px; }
+  h1 { margin: 0; font-size: 20px; }
+  p { margin: 8px 0; font-size: 14px; line-height: 1.6; color: #c4cde0; }
+  .client { margin: 16px 0; padding: 12px 14px; background: #10141d; border: 1px solid #303a4f; border-radius: 8px; font-size: 13px; color: #dbe3f2; }
+  .client strong { color: #f1f5fc; }
+  .client code { word-break: break-all; color: #93c5fd; }
+  label { display: block; font-size: 12.5px; color: #b4c0d6; margin: 16px 0 6px; }
+  input[type=password] {
+    width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #3c4862;
+    background: #0b0e14; color: #f1f5fc; font-size: 14px; font-family: ui-monospace, Consolas, monospace;
+  }
+  input[type=password]::placeholder { color: #8c9ab4; }
+  .error { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(239,68,68,.18); border: 1px solid rgba(248,113,113,.5); color: #fecaca; font-size: 13px; }
+  button {
+    margin-top: 20px; width: 100%; padding: 11px 16px; border: 0; border-radius: 8px;
+    background: #2563eb; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { background: #1d4ed8; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="head">
+    <img src="/icon.png" alt="{{SERVER_NAME}}" />
+    <h1>授权访问 {{SERVER_NAME}}</h1>
+  </div>
+  <p>下面的应用请求使用你的 {{SERVER_NAME}} 本地工作区与聚合工具。请求方名称由客户端自行申报——<strong>仅当你刚刚在该应用（例如 Gemini）里主动发起了关联时才授权</strong>。确认无误后粘贴 API Key。</p>
+  <div class="client">
+    请求方：<strong>{{CLIENT_NAME}}</strong><br />
+    授权后将跳转到：<code>{{REDIRECT_URI}}</code>
+  </div>
+  <form method="post" action="/oauth/authorize" autocomplete="off">
+{{FIELDS}}    <label for="api_key">API Key（在 NexusMCP 桌面控制台「工作区与安全」里复制）</label>
+    <input type="password" id="api_key" name="api_key" placeholder="粘贴 API Key" required autofocus />
+{{ERROR}}    <button type="submit">授权</button>
+  </form>
+</div>
+</body>
+</html>

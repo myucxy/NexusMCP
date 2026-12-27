@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Packaged release artifacts & local runtime data
+/dist/
+/logs/
+config.toml
+config.toml.lock
+config.toml.broken-*
+.oauth_tokens.json
+.mcp_trash/
+
+# Downloaded cloudflared binaries & updater backups
+cloudflared
+cloudflared.exe
+*.old
+*.download
+
+# Local internal review notes
+docs/review-*.md
+docs/optimization-plan.md
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

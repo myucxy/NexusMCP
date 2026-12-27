@@ -1,0 +1,88 @@
+[server]
+# 本机 MCP 实例自定义名称（多台电脑同时接入时区分用，如 "书房电脑" / "MacBook-Pro"；留空默认 "NexusMCP"）
+name = ""
+# MCP Streamable HTTP 监听地址（仅建议绑定 127.0.0.1，通过内置 Cloudflare 隧道暴露到公网）
+# 注：v0.5.0 起已改为原生跨平台桌面控制台，不再监听本地 Web UI 管理端口
+bind = "127.0.0.1:8000"
+# 首次无配置启动时会自动生成随机高强度密钥
+api_key = "REPLACE_WITH_STRONG_RANDOM_SECRET"
+# 防 DNS Rebinding：只放行本机回环地址和你自己的域名。
+# 隧道分配到的地址（*.trycloudflare.com）由应用自动加入、自动清理
+allowed_hosts = ["mcp.yourdomain.com", "127.0.0.1", "localhost"]
+# 可选：审计日志路径（JSONL 格式，自动按 5 MB 滚动并截断超长参数）
+audit_log = "./logs/audit.jsonl"
+
+# 登录系统后自动启动本应用（Windows 注册表 / macOS LaunchAgent / Linux XDG autostart）
+autostart = false
+
+[filesystem]
+allowed_roots = ["E:\\AIcode"]
+read_only = false
+max_read_bytes = 524288          # 单次读取上限 512 KiB
+allow_permanent_delete = false   # 默认禁止物理硬删，删除一律进 .mcp_trash
+
+[filesystem.trash]
+enabled = true
+retention_days = 14
+max_size_mb = 1024
+
+[filesystem.security]
+extra_deny_read_write = []
+extra_deny_write = []
+allow_exceptions = ["**/.env.example", "**/.env.template", "**/.env.sample"]
+
+[tunnel]
+# 内置 Cloudflare 隧道：把本地 MCP 端口暴露到公网（默认关闭，可在桌面控制台一键开启）
+enabled = false
+# cloudflared 路径（Windows 默认 ./cloudflared.exe，macOS/Linux 默认 ./cloudflared）
+binary = "./cloudflared.exe"
+# quick = 临时域名（免费免账号，重启后变化）；token = 固定域名（推荐在桌面控制台用 Cloudflare API 一键绑定）
+mode = "quick"
+token = ""
+public_url = ""
+
+[tunnel.cloudflare]
+api_token = ""
+account_id = ""
+zone_id = ""
+zone_name = ""
+tunnel_id = ""
+hostname = ""
+
+[oauth]
+public_url = ""
+access_token_ttl_secs = 3600
+refresh_token_ttl_secs = 2592000
+token_store = "./oauth_tokens.json"
+
+[exec]
+# 本地命令执行插件（cmd_run / cmd_start / cmd_output / cmd_kill / cmd_list），高风险默认关闭
+enabled = false
+default_timeout_secs = 60
+max_timeout_secs = 300
+max_output_bytes = 65536
+# 程序白名单（如 ["cargo", "git", "python", "node"]，面向原生可执行文件裸名）：
+# - 非空时启用无 shell 直启模式，拒绝拼接符号、路径前缀与自定义 env
+# - 留空表示允许以当前账号执行任意命令（仅保留基础高危词防呆护栏）
+allowed_programs = []
+extra_denied_patterns = []
+allow_in_read_only = false
+
+# 外部本地 MCP 聚合配置示例（也可直接在桌面控制台「外部 MCP 聚合」页表单新增或粘贴 mcpServers JSON 导入）
+# [mcp_servers.github]
+# enabled = true
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-github"]
+# timeout_secs = 30
+# auto_restart = true
+# disabled_tools = []
+# [mcp_servers.github.env]
+# GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_xxx"
+#
+# [mcp_servers.local_service]
+# enabled = true
+# transport = "http"
+# url = "http://127.0.0.1:9100/mcp"
+# timeout_secs = 30
+# disabled_tools = []

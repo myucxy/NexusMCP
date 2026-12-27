@@ -1,0 +1,50 @@
+[package]
+name = "nexus-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arboard.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dunce.workspace = true
+eframe.workspace = true
+image.workspace = true
+nexus-core = { path = "../core" }
+nexus-plugin-exec = { path = "../plugin-exec" }
+nexus-plugin-fs = { path = "../plugin-fs" }
+nexus-plugin-mcp = { path = "../plugin-mcp" }
+nexus-tunnel-supervisor = { path = "../tunnel-supervisor" }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+ureq.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# 把 assets/app.ico 嵌入为 exe 的文件图标（由 build.rs 调用）
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true
